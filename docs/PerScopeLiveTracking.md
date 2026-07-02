@@ -25,18 +25,18 @@ async-profiler already has.
 
 ### 1. Public Java API (`one.profiler`, new classes)
 
-The app developer touches only `ScopeRegistry`, `ProfilingScope`, and `ScopedLiveSnapshot`.
+The app developer touches only `ScopeRegistry`, `Scope`, and `LiveSnapshot`.
 The `AsyncProfiler` singleton is wrapped **internally** and never appears in user code.
 
 ```java
 public final class ScopeRegistry implements AutoCloseable {
     public static ScopeRegistry create();          // starts tracking; internally uses AsyncProfiler.getInstance()
-    public ProfilingScope scope(String name);      // get-or-create by name (Micrometer registry.counter(name) idiom)
-    public ScopedLiveSnapshot takeLiveSnapshot();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
+    public Scope scope(String name);      // get-or-create by name (Micrometer registry.counter(name) idiom)
+    public LiveSnapshot takeSnapshot();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
     public void close();                           // stops tracking
 }
 
-public final class ProfilingScope {
+public final class Scope {
     public String name();
     public Handle enter();                         // enterScope0(id); returns AutoCloseable
     public interface Handle extends AutoCloseable {
@@ -44,10 +44,10 @@ public final class ProfilingScope {
     }
 }
 
-public final class ScopedLiveSnapshot {        // immutable; returned by takeLiveSnapshot()
+public final class LiveSnapshot {        // immutable; returned by takeSnapshot()
     public long gcId();                            // async-profiler _gc_id at dump time (generation / dirty marker, NOT major-only)
     public long timestamp();                       // when the snapshot was taken
-    public Map<ProfilingScope, Long> bytes();  // whole snapshot (assembled by the registry from native id -> bytes rows)
+    public Map<Scope, Long> bytes();  // whole snapshot (assembled by the registry from native id -> bytes rows)
 }
 ```
 
@@ -56,21 +56,21 @@ public final class ScopedLiveSnapshot {        // immutable; returned by takeLiv
   `live` mode plus the new `scopes` gate). Users never reference `AsyncProfiler` or any command
   string. Without `scopes`, there is zero per-scope cost.
 - **Get-or-create:** `registry.scope(name)` mirrors Micrometer's `registry.counter(name)` — the
-  same name returns the same `ProfilingScope`; the first call mints the id via `registerScope0()`
+  same name returns the same `Scope`; the first call mints the id via `registerScope0()`
   and caches it. Java owns the `scopeId → name` map; native only ever deals in ids.
 - **enter()/close()** follow ballast's rules: try-with-resources gives LIFO; double-close on the
   owning thread is idempotent; closing on another thread throws; there is **no** automatic
   cross-thread propagation (call `enter()` on the worker thread).
-- **Polling / reading:** call `registry.takeLiveSnapshot()` whenever you want a reading. It is a
+- **Polling / reading:** call `registry.takeSnapshot()` whenever you want a reading. It is a
   **synchronous pull**: it runs `dumpScoped,live` under the hood, parses the reply, and returns
-  an immutable `ScopedLiveSnapshot`. There is no push or callback — poll on whatever cadence
+  an immutable `LiveSnapshot`. There is no push or callback — poll on whatever cadence
   you like (a scheduled task, or right after a `System.gc()` for a tighter live number). The first
   cut exposes only the whole map, `bytes()` (a per-scope single-value accessor is
   deferred).
-- **The registry owns the scope map.** The `ScopeRegistry` maintains the `scopeId → ProfilingScope`
+- **The registry owns the scope map.** The `ScopeRegistry` maintains the `scopeId → Scope`
   map internally (populated as `registry.scope(name)` mints ids) — the application never manages it.
   Native returns only `id → liveBytes` rows; the registry assembles the snapshot's
-  `Map<ProfilingScope, Long>` by joining those rows against its map.
+  `Map<Scope, Long>` by joining those rows against its map.
 
 ### 2. async-profiler Java ↔ C++ (JNI + command)
 
@@ -113,16 +113,16 @@ New command, parsed and dispatched through the single existing choke point:
 // Per-scope live tracking. The AsyncProfiler singleton is never referenced.
 try (ScopeRegistry registry = ScopeRegistry.create()) {
 
-    ProfilingScope cache = registry.scope("tenant-cache");   // get-or-create by name
+    Scope cache = registry.scope("tenant-cache");   // get-or-create by name
 
     // Attribute this thread's allocations to the scope for the duration of the block.
-    try (ProfilingScope.Handle h = cache.enter()) {
+    try (Scope.Handle h = cache.enter()) {
         loadIntoCache();          // sampled allocations here count toward "tenant-cache"
     }
 
     // Poll a reading whenever you want one (e.g. on a timer, or after System.gc()).
-    ScopedLiveSnapshot snap = registry.takeLiveSnapshot();
-    Map<ProfilingScope, Long> live = snap.bytes();   // whole map only, for now
+    LiveSnapshot snap = registry.takeSnapshot();
+    Map<Scope, Long> live = snap.bytes();   // whole map only, for now
     System.out.printf("gc=%d @%d  tenant-cache live=%d bytes%n",
                       snap.gcId(), snap.timestamp(), live.get(cache));
 
@@ -135,7 +135,7 @@ try (ScopeRegistry registry = ScopeRegistry.create()) {
 ## Critical files
 
 Java API (new + wiring):
-- `src/api/one/profiler/ScopeRegistry.java`, `ProfilingScope.java`, `ScopedLiveSnapshot.java`
+- `src/api/one/profiler/ScopeRegistry.java`, `Scope.java`, `LiveSnapshot.java`
   (new). `ScopeRegistry` wraps the `AsyncProfiler` singleton internally.
 - `src/javaApi.cpp` + the natives table and dynamic `RegisterNatives` (model on
   `RecordingAPI::registerNatives`) — wire `registerScope0`/`enterScope0`/`exitScope0`.
@@ -174,7 +174,7 @@ Track `DataDog/java-profiler`, file `ddprof-lib/src/main/cpp/livenessTracker.cpp
 ## Explicitly deferred
 
 Shared/roll-up attribution (API shaped to add `scope(name, Mode)` + `registerScope0(int mode)`
-later), the per-scope single-value snapshot accessor (a `bytes(ProfilingScope)` overload), churn/"all" bytes,
+later), the per-scope single-value snapshot accessor (a `bytes(Scope)` overload), churn/"all" bytes,
 confidence intervals, JFR export of scope data, OpenTelemetry bridge, major-GC-only snapshots, and
 virtual-thread carrier-migration correctness.
 
@@ -184,7 +184,7 @@ virtual-thread carrier-migration correctness.
 2. Functional test (new, using JOL for ground truth like ballast's `MultiThreadedWorkloadDemo`):
    - `registry.scope(...)` two scopes; inside each, allocate arrays of known size, retain some,
      drop others.
-   - `System.gc()`, then `takeLiveSnapshot()`; assert per-scope `liveBytes` is in the right ballpark
+   - `System.gc()`, then `takeSnapshot()`; assert per-scope `liveBytes` is in the right ballpark
      (sampling is approximate, so assert ranges, not exact bytes).
    - Assert the `gcId`/`timestamp` header is present and `gcId` advances across GCs.
 3. Nesting: nested `enter()` attributes allocations to the innermost scope (exclusive).
