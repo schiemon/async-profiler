@@ -32,7 +32,7 @@ The `AsyncProfiler` singleton is wrapped **internally** and never appears in use
 public final class ScopeRegistry implements AutoCloseable {
     public static ScopeRegistry create();          // starts tracking; internally uses AsyncProfiler.getInstance()
     public ProfilingScope scope(String name);      // get-or-create by name (Micrometer registry.counter(name) idiom)
-    public ScopedLiveSnapshot dumpLive();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
+    public ScopedLiveSnapshot takeLiveSnapshot();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
     public void close();                           // stops tracking
 }
 
@@ -44,7 +44,7 @@ public final class ProfilingScope {
     }
 }
 
-public final class ScopedLiveSnapshot {        // immutable; returned by dumpLive()
+public final class ScopedLiveSnapshot {        // immutable; returned by takeLiveSnapshot()
     public long gcId();                            // async-profiler _gc_id at dump time (generation / dirty marker, NOT major-only)
     public long timestamp();                       // when the snapshot was taken
     public Map<ProfilingScope, Long> bytes();  // whole snapshot (assembled by the registry from native id -> bytes rows)
@@ -61,7 +61,7 @@ public final class ScopedLiveSnapshot {        // immutable; returned by dumpLiv
 - **enter()/close()** follow ballast's rules: try-with-resources gives LIFO; double-close on the
   owning thread is idempotent; closing on another thread throws; there is **no** automatic
   cross-thread propagation (call `enter()` on the worker thread).
-- **Polling / reading:** call `registry.dumpLive()` whenever you want a reading. It is a
+- **Polling / reading:** call `registry.takeLiveSnapshot()` whenever you want a reading. It is a
   **synchronous pull**: it runs `dumpScoped,live` under the hood, parses the reply, and returns
   an immutable `ScopedLiveSnapshot`. There is no push or callback — poll on whatever cadence
   you like (a scheduled task, or right after a `System.gc()` for a tighter live number). The first
@@ -121,7 +121,7 @@ try (ScopeRegistry registry = ScopeRegistry.create()) {
     }
 
     // Poll a reading whenever you want one (e.g. on a timer, or after System.gc()).
-    ScopedLiveSnapshot snap = registry.dumpLive();
+    ScopedLiveSnapshot snap = registry.takeLiveSnapshot();
     Map<ProfilingScope, Long> live = snap.bytes();   // whole map only, for now
     System.out.printf("gc=%d @%d  tenant-cache live=%d bytes%n",
                       snap.gcId(), snap.timestamp(), live.get(cache));
@@ -184,7 +184,7 @@ virtual-thread carrier-migration correctness.
 2. Functional test (new, using JOL for ground truth like ballast's `MultiThreadedWorkloadDemo`):
    - `registry.scope(...)` two scopes; inside each, allocate arrays of known size, retain some,
      drop others.
-   - `System.gc()`, then `dumpLive()`; assert per-scope `liveBytes` is in the right ballpark
+   - `System.gc()`, then `takeLiveSnapshot()`; assert per-scope `liveBytes` is in the right ballpark
      (sampling is approximate, so assert ranges, not exact bytes).
    - Assert the `gcId`/`timestamp` header is present and `gcId` advances across GCs.
 3. Nesting: nested `enter()` attributes allocations to the innermost scope (exclusive).
