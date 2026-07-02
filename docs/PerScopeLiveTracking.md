@@ -47,8 +47,7 @@ public final class ProfilingScope {
 public final class ProfilingScopeSnapshot {        // immutable; returned by dumpLive()
     public long gcId();                            // async-profiler _gc_id at dump time (generation / dirty marker, NOT major-only)
     public long timestamp();                       // when the snapshot was taken
-    public long liveBytes(ProfilingScope scope);   // live bytes for one scope
-    public Map<ProfilingScope, Long> liveBytesByScope();  // whole snapshot; no name lookup needed
+    public Map<ProfilingScope, Long> liveBytesByScope();  // whole snapshot (assembled in Java from native id -> bytes rows)
 }
 ```
 
@@ -65,9 +64,12 @@ public final class ProfilingScopeSnapshot {        // immutable; returned by dum
 - **Polling / reading:** call `registry.dumpLive()` whenever you want a reading. It is a
   **synchronous pull**: it runs `dumpScoped,live` under the hood, parses the reply, and returns
   an immutable `ProfilingScopeSnapshot`. There is no push or callback — poll on whatever cadence
-  you like (a scheduled task, or right after a `System.gc()` for a tighter live number).
-  `liveBytes(scope)` reads one scope; `liveBytesByScope()` returns the whole snapshot without any
-  name lookup.
+  you like (a scheduled task, or right after a `System.gc()` for a tighter live number). The first
+  cut exposes only the whole map, `liveBytesByScope()` (a per-scope single-value accessor is
+  deferred).
+- **The scope map lives in Java.** Java owns the `scopeId → ProfilingScope` map (built as
+  `registry.scope(name)` mints ids). Native returns only `id → liveBytes` rows; the snapshot's
+  `Map<ProfilingScope, Long>` is assembled Java-side by joining those rows against that map.
 
 ### 2. async-profiler Java ↔ C++ (JNI + command)
 
@@ -119,13 +121,13 @@ try (ScopeRegistry registry = ScopeRegistry.create()) {
 
     // Poll a reading whenever you want one (e.g. on a timer, or after System.gc()).
     ProfilingScopeSnapshot snap = registry.dumpLive();
-    long bytes = snap.liveBytes(cache);
+    Map<ProfilingScope, Long> live = snap.liveBytesByScope();   // whole map only, for now
     System.out.printf("gc=%d @%d  tenant-cache live=%d bytes%n",
-                      snap.gcId(), snap.timestamp(), bytes);
+                      snap.gcId(), snap.timestamp(), live.get(cache));
 
-    // Or iterate the whole snapshot without holding each scope.
-    snap.liveBytesByScope().forEach((scope, live) ->
-            System.out.println(scope.name() + " = " + live));
+    // Or iterate the whole snapshot.
+    live.forEach((scope, bytes) ->
+            System.out.println(scope.name() + " = " + bytes));
 }   // close() stops tracking
 ```
 
@@ -171,8 +173,9 @@ Track `DataDog/java-profiler`, file `ddprof-lib/src/main/cpp/livenessTracker.cpp
 ## Explicitly deferred
 
 Shared/roll-up attribution (API shaped to add `scope(name, Mode)` + `registerScope0(int mode)`
-later), churn/"all" bytes, confidence intervals, JFR export of scope data, OpenTelemetry bridge,
-major-GC-only snapshots, and virtual-thread carrier-migration correctness.
+later), per-scope single-value snapshot accessor (`liveBytes(scope)`), churn/"all" bytes,
+confidence intervals, JFR export of scope data, OpenTelemetry bridge, major-GC-only snapshots, and
+virtual-thread carrier-migration correctness.
 
 ## Verification (end-to-end)
 
