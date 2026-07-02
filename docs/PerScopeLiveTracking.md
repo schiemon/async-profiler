@@ -25,14 +25,14 @@ async-profiler already has.
 
 ### 1. Public Java API (`one.profiler`, new classes)
 
-The app developer touches only `ScopeRegistry`, `ProfilingScope`, and `ProfilingScopeSnapshot`.
+The app developer touches only `ScopeRegistry`, `ProfilingScope`, and `ScopedLiveSnapshot`.
 The `AsyncProfiler` singleton is wrapped **internally** and never appears in user code.
 
 ```java
 public final class ScopeRegistry implements AutoCloseable {
     public static ScopeRegistry create();          // starts tracking; internally uses AsyncProfiler.getInstance()
     public ProfilingScope scope(String name);      // get-or-create by name (Micrometer registry.counter(name) idiom)
-    public ProfilingScopeSnapshot dumpLive();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
+    public ScopedLiveSnapshot dumpLive();      // synchronous poll: runs dumpScoped,live, returns a fresh snapshot
     public void close();                           // stops tracking
 }
 
@@ -44,10 +44,10 @@ public final class ProfilingScope {
     }
 }
 
-public final class ProfilingScopeSnapshot {        // immutable; returned by dumpLive()
+public final class ScopedLiveSnapshot {        // immutable; returned by dumpLive()
     public long gcId();                            // async-profiler _gc_id at dump time (generation / dirty marker, NOT major-only)
     public long timestamp();                       // when the snapshot was taken
-    public Map<ProfilingScope, Long> liveBytesByScope();  // whole snapshot (assembled by the registry from native id -> bytes rows)
+    public Map<ProfilingScope, Long> bytes();  // whole snapshot (assembled by the registry from native id -> bytes rows)
 }
 ```
 
@@ -63,9 +63,9 @@ public final class ProfilingScopeSnapshot {        // immutable; returned by dum
   cross-thread propagation (call `enter()` on the worker thread).
 - **Polling / reading:** call `registry.dumpLive()` whenever you want a reading. It is a
   **synchronous pull**: it runs `dumpScoped,live` under the hood, parses the reply, and returns
-  an immutable `ProfilingScopeSnapshot`. There is no push or callback — poll on whatever cadence
+  an immutable `ScopedLiveSnapshot`. There is no push or callback — poll on whatever cadence
   you like (a scheduled task, or right after a `System.gc()` for a tighter live number). The first
-  cut exposes only the whole map, `liveBytesByScope()` (a per-scope single-value accessor is
+  cut exposes only the whole map, `bytes()` (a per-scope single-value accessor is
   deferred).
 - **The registry owns the scope map.** The `ScopeRegistry` maintains the `scopeId → ProfilingScope`
   map internally (populated as `registry.scope(name)` mints ids) — the application never manages it.
@@ -121,8 +121,8 @@ try (ScopeRegistry registry = ScopeRegistry.create()) {
     }
 
     // Poll a reading whenever you want one (e.g. on a timer, or after System.gc()).
-    ProfilingScopeSnapshot snap = registry.dumpLive();
-    Map<ProfilingScope, Long> live = snap.liveBytesByScope();   // whole map only, for now
+    ScopedLiveSnapshot snap = registry.dumpLive();
+    Map<ProfilingScope, Long> live = snap.bytes();   // whole map only, for now
     System.out.printf("gc=%d @%d  tenant-cache live=%d bytes%n",
                       snap.gcId(), snap.timestamp(), live.get(cache));
 
@@ -135,7 +135,7 @@ try (ScopeRegistry registry = ScopeRegistry.create()) {
 ## Critical files
 
 Java API (new + wiring):
-- `src/api/one/profiler/ScopeRegistry.java`, `ProfilingScope.java`, `ProfilingScopeSnapshot.java`
+- `src/api/one/profiler/ScopeRegistry.java`, `ProfilingScope.java`, `ScopedLiveSnapshot.java`
   (new). `ScopeRegistry` wraps the `AsyncProfiler` singleton internally.
 - `src/javaApi.cpp` + the natives table and dynamic `RegisterNatives` (model on
   `RecordingAPI::registerNatives`) — wire `registerScope0`/`enterScope0`/`exitScope0`.
@@ -174,7 +174,7 @@ Track `DataDog/java-profiler`, file `ddprof-lib/src/main/cpp/livenessTracker.cpp
 ## Explicitly deferred
 
 Shared/roll-up attribution (API shaped to add `scope(name, Mode)` + `registerScope0(int mode)`
-later), per-scope single-value snapshot accessor (`liveBytes(scope)`), churn/"all" bytes,
+later), the per-scope single-value snapshot accessor (a `bytes(ProfilingScope)` overload), churn/"all" bytes,
 confidence intervals, JFR export of scope data, OpenTelemetry bridge, major-GC-only snapshots, and
 virtual-thread carrier-migration correctness.
 
