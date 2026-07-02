@@ -47,7 +47,7 @@ public final class ProfilingScope {
 public final class ProfilingScopeSnapshot {        // immutable; returned by dumpLive()
     public long gcId();                            // async-profiler _gc_id at dump time (generation / dirty marker, NOT major-only)
     public long timestamp();                       // when the snapshot was taken
-    public Map<ProfilingScope, Long> liveBytesByScope();  // whole snapshot (assembled in Java from native id -> bytes rows)
+    public Map<ProfilingScope, Long> liveBytesByScope();  // whole snapshot (assembled by the registry from native id -> bytes rows)
 }
 ```
 
@@ -67,9 +67,10 @@ public final class ProfilingScopeSnapshot {        // immutable; returned by dum
   you like (a scheduled task, or right after a `System.gc()` for a tighter live number). The first
   cut exposes only the whole map, `liveBytesByScope()` (a per-scope single-value accessor is
   deferred).
-- **The scope map lives in Java.** Java owns the `scopeId → ProfilingScope` map (built as
-  `registry.scope(name)` mints ids). Native returns only `id → liveBytes` rows; the snapshot's
-  `Map<ProfilingScope, Long>` is assembled Java-side by joining those rows against that map.
+- **The registry owns the scope map.** The `ScopeRegistry` maintains the `scopeId → ProfilingScope`
+  map internally (populated as `registry.scope(name)` mints ids) — the application never manages it.
+  Native returns only `id → liveBytes` rows; the registry assembles the snapshot's
+  `Map<ProfilingScope, Long>` by joining those rows against its map.
 
 ### 2. async-profiler Java ↔ C++ (JNI + command)
 
