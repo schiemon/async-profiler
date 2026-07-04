@@ -178,6 +178,41 @@ Track `DataDog/java-profiler`, file `ddprof-lib/src/main/cpp/livenessTracker.cpp
 
 ---
 
+# Part 3 — Implementation plan
+
+Three milestones, each independently verifiable. Testing is stated as intent, not fixed cases.
+
+## M1 — Walking skeleton + deterministic core
+
+Everything that does not need the allocation sampler, made real (not stubbed): the Java API
+(`ScopeRegistry` / `Scope` / `LiveSnapshot`), the five natives, the `scopes` flag and
+`dumpScoped,live` command, the per-scope table storage, dump serialization, and `reset`. Two
+testability seams: an injectable command backend on the Java side, and a native seed hook to
+populate a table without the sampler.
+
+Testing is comprehensive and deterministic: the Java API contract, snapshot parse/assemble, and the
+native command, wire-format, and reset paths.
+
+## M2 — Live allocation capture
+
+Wire tracking to real allocations: the per-thread scope stack (enter/exit) and the alloc-time
+double-insert into the leaf scope's table, with the global `LiveRefs` left untouched.
+
+Testing uses real multi-threaded workloads that start threads, allocate and retain known volumes
+across scopes, and evaluate per-scope accuracy against ground truth (tolerance ranges, since
+sampling is approximate). It covers concurrency, nesting, dropped-objects-go-to-zero, and the
+off-path.
+
+## M3 — Automatic cleanup + hardening
+
+The epoch-guarded pruning that mimics DataDog's triggers, table-full growth, and jweak overflow
+handling.
+
+Testing checks that liveness falls after retained objects are dropped and GC runs, and behavior
+under table capacity/overflow.
+
+---
+
 # Deferred
 
 Shared/roll-up attribution (add `scope(name, Mode)` + `registerScope0(int mode)` later), the
@@ -185,13 +220,7 @@ per-scope single-value snapshot accessor (a `bytes(Scope)` overload), churn/"all
 intervals, JFR export of scope data, OpenTelemetry bridge, major-GC-only snapshots, and
 virtual-thread carrier-migration correctness.
 
-# Verification (end-to-end)
+# Build
 
-1. Build: `make` (native lib + `async-profiler.jar`).
-2. Functional test (new, JOL ground truth like ballast's `MultiThreadedWorkloadDemo`): two scopes,
-   allocate known sizes inside each, retain some and drop others, `System.gc()`, `takeSnapshot()`;
-   assert per-scope `bytes()` is in the right ballpark (assert ranges, not exact — sampling is
-   approximate); assert `gcId` advances across GCs; assert `reset(scope)` zeroes that scope.
-3. Nesting: nested `enter()` attributes allocations to the innermost scope (exclusive).
-4. Off-path: with `scopes` absent, no per-scope tracking occurs (plain `live` unchanged, no
-   double-insert).
+`make` builds the native lib and `async-profiler.jar`. Per-milestone verification is described in
+Part 3.
